@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0f2a4a">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="RT Driver Log">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="icon" href="icon-192.png">
+<title>RT Driver Log</title>
+<style>
+  :root { --navy:#0f2a4a; --green:#1f9d55; --red:#d64545; --amber:#b7791f; --bg:#f4f6f9; --card:#fff; --text:#1a202c; --muted:#5a6473; }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html,body { margin:0; background:var(--bg); color:var(--text); font:16px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }
+  header { background:var(--navy); color:#fff; padding:calc(12px + env(safe-area-inset-top)) 16px 12px; display:flex; justify-content:space-between; align-items:center; }
+  header h1 { font-size:18px; margin:0; }
+  #clock { font-variant-numeric:tabular-nums; font-size:18px; }
+  main { max-width:520px; margin:0 auto; padding:16px; }
+  .hidden { display:none !important; }
+  .lead { font-size:22px; font-weight:700; margin:8px 0 14px; }
+  .grid { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+  .choice { padding:22px 10px; font-size:20px; font-weight:600; border:2px solid #d5dbe3; border-radius:14px; background:var(--card); color:var(--text); }
+  .choice.on { border-color:var(--navy); background:#e6eef8; }
+  .big { display:block; width:100%; padding:26px 12px; margin:18px 0 8px; border:0; border-radius:16px; color:#fff; font-size:24px; font-weight:800; letter-spacing:.5px; }
+  .big:disabled { opacity:.35; }
+  .green { background:var(--green); } .red { background:var(--red); } .navy { background:var(--navy); }
+  .mid { padding:14px 18px; border:0; border-radius:12px; background:var(--navy); color:#fff; font-size:17px; font-weight:600; }
+  .link { background:none; border:0; color:var(--navy); text-decoration:underline; font-size:16px; padding:14px 0; }
+  .banner { padding:10px 12px; border-radius:10px; margin-bottom:12px; font-size:15px; }
+  .b-off { background:#fff4e0; color:#7a4b00; } .b-sync { background:#e6eef8; color:var(--navy); }
+  .b-err { background:#fde8e8; color:#8a1c1c; } .b-ok { background:#e3f6ea; color:#14532d; }
+  .warn { background:#fff4e0; border-left:5px solid var(--amber); padding:14px; border-radius:10px; font-size:18px; }
+  .err { color:var(--red); font-weight:600; min-height:1.4em; }
+  .muted { color:var(--muted); font-size:14px; }
+  .dots { display:flex; gap:14px; justify-content:center; margin:14px 0 18px; }
+  .dots span { width:18px; height:18px; border-radius:50%; border:2px solid var(--navy); }
+  .dots span.f { background:var(--navy); }
+  .pad { display:grid; grid-template-columns:repeat(3,1fr); gap:10px; }
+  .pad button { padding:18px 0; font-size:26px; font-weight:600; border:0; border-radius:14px; background:var(--card); box-shadow:0 1px 2px rgba(0,0,0,.08); color:var(--text); }
+  .pad button.k { font-size:16px; color:var(--muted); }
+  input.text, input[type=time], input[type=month], select { width:100%; padding:14px; font-size:18px; border:2px solid #d5dbe3; border-radius:12px; margin-bottom:12px; background:#fff; }
+  details { margin-top:14px; background:var(--card); padding:12px; border-radius:12px; }
+  summary { font-size:16px; color:var(--navy); }
+  .done { text-align:center; padding-top:30px; }
+  .done .icon { font-size:72px; line-height:1; }
+  #busy { position:fixed; inset:0; background:rgba(15,42,74,.55); color:#fff; display:flex; align-items:center; justify-content:center; font-size:20px; font-weight:600; z-index:9; }
+  table { width:100%; border-collapse:collapse; font-size:13px; background:#fff; }
+  th,td { padding:6px 5px; border-bottom:1px solid #e3e7ee; text-align:left; vertical-align:top; }
+  th { background:#e8eef7; position:sticky; top:0; }
+  .tablewrap { overflow:auto; max-height:55vh; border-radius:10px; margin-top:10px; }
+  tr.flag td { background:#fff7e6; }
+  .sum { display:grid; grid-template-columns:repeat(auto-fill,minmax(140px,1fr)); gap:8px; margin:10px 0; }
+  .sum div { background:#fff; border-radius:10px; padding:10px; }
+  .sum b { display:block; font-size:18px; }
+  .row2 { display:flex; gap:8px; } .row2 > * { flex:1; }
+</style>
+</head>
+<body>
+<header><h1>RT Driver Log</h1><div id="clock"></div></header>
+<main>
+  <div id="b-offline" class="banner b-off hidden">No signal. Taps are saved on this phone and will sync later.</div>
+  <div id="b-pending" class="banner b-sync hidden"></div>
+  <div id="b-clock" class="banner b-err hidden"></div>
+  <div id="b-notices"></div>
+
+  <!-- Not connected yet -->
+  <section id="s-setup" class="hidden">
+    <p class="lead">Almost ready</p>
+    <p>The app isn't connected to the Google Sheet yet. Open it once with data or Wi-Fi. If this keeps showing, ask Taurean.</p>
+    <button class="mid" onclick="boot()">Try again</button>
+  </section>
+
+  <!-- Pick driver -->
+  <section id="s-home" class="hidden">
+    <p class="lead">Who's driving?</p>
+    <div id="drivers" class="grid"></div>
+    <button class="link" onclick="startAdmin()">Admin</button>
+  </section>
+
+  <!-- PIN -->
+  <section id="s-pin" class="hidden">
+    <p class="lead" id="pin-title"></p>
+    <input id="other-name" class="text hidden" placeholder="Type your name" maxlength="40" autocomplete="off">
+    <div class="dots" id="dots"><span></span><span></span><span></span><span></span></div>
+    <div class="pad" id="pad"></div>
+    <p class="err" id="pin-err"></p>
+    <button class="link" onclick="goHome()">&larr; Back</button>
+  </section>
+
+  <!-- Trip -->
+  <section id="s-trip" class="hidden">
+    <p class="lead" id="hello"></p>
+    <p id="unverified" class="banner b-off hidden">No signal, so your PIN will be checked when the phone syncs.</p>
+    <div id="open-box" class="hidden">
+      <div class="warn" id="open-msg"></div>
+      <button class="big red" id="btn-out">OUT &ndash; I've stopped driving</button>
+      <details>
+        <summary>I stopped earlier and forgot to tap OUT</summary>
+        <p class="muted">Enter the time you actually stopped. Taurean will see it was entered later.</p>
+        <input type="time" id="earlier">
+        <button class="mid" id="btn-earlier">Save stop time</button>
+      </details>
+    </div>
+    <div id="new-box" class="hidden">
+      <p>Which vehicle?</p>
+      <div id="vehicles" class="grid"></div>
+      <button class="big green" id="btn-in" disabled>IN &ndash; Start driving</button>
+      <button class="link" id="btn-other-out">I started on another phone &ndash; tap OUT</button>
+    </div>
+    <p class="err" id="trip-err"></p>
+    <button class="link" onclick="goHome()">&larr; Cancel</button>
+  </section>
+
+  <!-- Done -->
+  <section id="s-done" class="hidden done">
+    <div class="icon" id="done-icon"></div>
+    <p class="lead" id="done-msg"></p>
+    <p id="done-sub"></p>
+    <p id="done-sync" class="banner"></p>
+    <button class="mid" onclick="goHome()">Done</button>
+  </section>
+
+  <!-- Admin -->
+  <section id="s-admin" class="hidden">
+    <p class="lead">Trips</p>
+    <div class="row2">
+      <input type="month" id="month">
+      <select id="f-driver"><option value="">All drivers</option></select>
+    </div>
+    <button class="mid" id="btn-load" style="width:100%">Load month</button>
+    <div class="sum" id="sum"></div>
+    <button class="mid navy" id="btn-xlsx" style="width:100%">Download Excel</button>
+    <p class="muted">Rows shaded orange need checking against the GPS report.</p>
+    <div class="tablewrap"><table><thead><tr><th>Date</th><th>Driver</th><th>Vehicle</th><th>In</th><th>Out</th><th>Time</th><th>Notes</th></tr></thead><tbody id="tbody"></tbody></table></div>
+    <button class="link" onclick="goHome()">&larr; Exit admin</button>
+  </section>
+</main>
+<div id="busy" class="hidden"></div>
+<script src="app.js"></script>
+</body>
+</html>
