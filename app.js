@@ -14,9 +14,13 @@ const setQueue = q => store.set('rt_queue', q);
 const getOpen = () => store.get('rt_open', {});
 const setOpen = o => store.set('rt_open', o);
 
-let cfg = store.get('rt_cfg', null);
+// The driver's secret code comes from his personal link (?k=...). Remember it for this phone.
+const urlKey = new URLSearchParams(location.search).get('k');
+if (urlKey) store.set('rt_key', urlKey);
+const KEY = urlKey || store.get('rt_key', '');
+let me = store.get('rt_me_' + KEY, null);   // { driver, vehicles }
 let sel = {};
-let padMode = 'driver';
+let pin = '';
 let syncing = false;
 let doneTimer = null;
 let adminPin = '', adminRows = [];
@@ -34,7 +38,6 @@ const fmtDate = ts => new Date(ts).toLocaleDateString('en-ZA', { weekday: 'short
 const sameDay = (a, b) => new Date(a).toDateString() === new Date(b).toDateString();
 const newId = p => p + '-' + (crypto.randomUUID ? crypto.randomUUID().replace(/-/g, '').slice(0, 12)
   : Date.now().toString(36) + Math.random().toString(36).slice(2, 8));
-const otherLabel = o => 'Other: ' + o.trim().replace(/\s+/g, ' ').slice(0, 40);
 
 async function api(body, ms) {
   if (!/^https:\/\//.test(API_URL)) throw new Error('not-configured');
@@ -48,12 +51,6 @@ async function api(body, ms) {
   } finally { clearTimeout(t); }
 }
 
-async function sha(s) {
-  try {
-    const b = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s));
-    return Array.from(new Uint8Array(b)).map(x => x.toString(16).padStart(2, '0')).join('');
-  } catch (e) { return null; }
-}
 
 function getLoc(ms) {
   return new Promise(res => {
@@ -94,32 +91,47 @@ function clockCheck(serverTime) {
 }
 
 /* ---------- start up ---------- */
+function noLink(title, msg) {
+  $('nolink-title').textContent = title;
+  $('nolink-msg').textContent = msg;
+  show('s-nolink');
+}
 async function boot() {
   renderBanners();
+  if (!KEY) return noLink('Open your personal link', 'This app only works from the personal link Taurean sent you on WhatsApp. Open that link, then add it to your home screen.');
+  busy(true, 'Loading…');
   try {
-    const c = await api({ action: 'config' }, 8000);
-    cfg = { drivers: c.drivers, vehicles: c.vehicles };
-    store.set('rt_cfg', cfg);
-    clockCheck(c.serverTime);
-  } catch (e) { /* offline: use the saved list */ }
-  if (!cfg || !cfg.drivers || !cfg.drivers.length) return show('s-setup');
+    const r = await api({ action: 'me', key: KEY }, 8000);
+    me = { driver: r.driver, vehicles: r.vehicles };
+    store.set('rt_me_' + KEY, me);
+    clockCheck(r.serverTime);
+    // Trust the sheet, unless this phone still has unsynced taps
+    if (!queue().some(e => e.key === KEY)) {
+      const o = getOpen();
+      if (r.open) o[KEY] = { vehicle: r.open.vehicle, ts: r.open.ts }; else delete o[KEY];
+      setOpen(o);
+    }
+  } catch (e) {
+    if (e.server) {
+      busy(false);
+      store.set('rt_me_' + KEY, null); me = null;
+      return noLink('Link not active', e.message);
+    }
+    // offline: use what this phone remembers
+  }
+  busy(false);
+  if (!me) return noLink('No signal', 'Open the app once with data or Wi-Fi to set it up on this phone.');
   goHome();
   trySync();
 }
 
 function goHome() {
   clearTimeout(doneTimer);
-  sel = {};
-  const g = $('drivers'); g.textContent = '';
-  cfg.drivers.forEach(name => {
-    const b = document.createElement('button'); b.className = 'choice'; b.textContent = name;
-    b.onclick = () => pickDriver(name); g.appendChild(b);
-  });
-  renderBanners();
-  show('s-home');
+  if (!me) return boot();
+  tripScreen();
 }
 
-/* ---------- PIN pad ---------- */
+/* ---------- admin PIN pad ---------- */
 function buildPad() {
   const p = $('pad');
   ['1', '2', '3', '4', '5', '6', '7', '8', '9', 'Clear', '0', 'Del'].forEach(k => {
@@ -128,64 +140,23 @@ function buildPad() {
     b.onclick = () => padKey(k); p.appendChild(b);
   });
 }
-function resetPin() { sel.pin = ''; drawDots(); }
-function drawDots() { $('dots').querySelectorAll('span').forEach((s, i) => s.classList.toggle('f', i < (sel.pin || '').length)); }
+function resetPin() { pin = ''; drawDots(); }
+function drawDots() { $('dots').querySelectorAll('span').forEach((s, i) => s.classList.toggle('f', i < pin.length)); }
 function padKey(k) {
   $('pin-err').textContent = '';
-  if (k === 'Clear') sel.pin = '';
-  else if (k === 'Del') sel.pin = (sel.pin || '').slice(0, -1);
-  else if ((sel.pin || '').length < 4) sel.pin = (sel.pin || '') + k;
+  if (k === 'Clear') pin = '';
+  else if (k === 'Del') pin = pin.slice(0, -1);
+  else if (pin.length < 4) pin += k;
   drawDots();
-  if (sel.pin.length === 4) setTimeout(padMode === 'admin' ? adminLogin : driverLogin, 120);
-}
-function pickDriver(name) {
-  padMode = 'driver';
-  sel = { name: name, pin: '' };
-  const isOther = name.toLowerCase() === 'other';
-  $('pin-title').textContent = isOther ? 'Other driver: name and PIN' : name + ', enter your PIN';
-  $('other-name').value = '';
-  $('other-name').classList.toggle('hidden', !isOther);
-  $('pin-err').textContent = '';
-  resetPin();
-  show('s-pin');
-}
-
-async function driverLogin() {
-  const name = sel.name;
-  const isOther = name.toLowerCase() === 'other';
-  const other = isOther ? $('other-name').value.trim() : '';
-  if (isOther && other.length < 2) { $('pin-err').textContent = 'Type your name first.'; return resetPin(); }
-  sel.other = other;
-  sel.driver = isOther ? otherLabel(other) : name;
-  const hashKey = await sha(name + '|' + sel.pin);
-  busy(true, 'Checking PIN…');
-  try {
-    const r = await api({ action: 'login', name: name, pin: sel.pin, otherName: other }, 8000);
-    sel.verified = true;
-    const h = store.get('rt_pins', {}); h[name] = hashKey; store.set('rt_pins', h);
-    clockCheck(r.serverTime);
-    // Trust the sheet, unless this phone still has unsynced taps for this driver
-    if (!queue().some(e => e.driver === sel.driver)) {
-      const o = getOpen();
-      if (r.open) o[sel.driver] = { vehicle: r.open.vehicle, ts: r.open.ts }; else delete o[sel.driver];
-      setOpen(o);
-    }
-  } catch (e) {
-    if (e.server) { busy(false); $('pin-err').textContent = e.message; return resetPin(); }
-    const saved = store.get('rt_pins', {})[name];
-    if (saved && hashKey && saved !== hashKey) { busy(false); $('pin-err').textContent = 'Wrong PIN.'; return resetPin(); }
-    sel.verified = !!saved;
-  }
-  busy(false);
-  tripScreen();
+  if (pin.length === 4) setTimeout(adminLogin, 120);
 }
 
 /* ---------- trip ---------- */
 function tripScreen() {
   $('trip-err').textContent = '';
-  $('hello').textContent = 'Hi ' + (sel.other || sel.name);
-  $('unverified').classList.toggle('hidden', !!sel.verified);
-  const o = getOpen()[sel.driver];
+  $('hello').textContent = 'Hi ' + me.driver;
+  renderBanners();
+  const o = getOpen()[KEY];
   $('open-box').classList.toggle('hidden', !o);
   $('new-box').classList.toggle('hidden', !!o);
   if (o) {
@@ -196,7 +167,7 @@ function tripScreen() {
     sel.vehicle = null;
     $('btn-in').disabled = true;
     const g = $('vehicles'); g.textContent = '';
-    cfg.vehicles.forEach(v => {
+    me.vehicles.forEach(v => {
       const b = document.createElement('button'); b.className = 'choice'; b.textContent = v;
       b.onclick = () => { sel.vehicle = v; g.querySelectorAll('button').forEach(x => x.classList.toggle('on', x === b)); $('btn-in').disabled = false; };
       g.appendChild(b);
@@ -206,7 +177,7 @@ function tripScreen() {
 }
 
 async function tap(type, manualHHmm) {
-  const o = getOpen()[sel.driver];
+  const o = getOpen()[KEY];
   let ts = Date.now();
   if (manualHHmm) {
     if (!o) return;
@@ -218,12 +189,11 @@ async function tap(type, manualHHmm) {
   busy(true, manualHHmm ? 'Saving…' : 'Saving… getting location');
   const loc = manualHHmm ? null : await getLoc(12000);
   const ev = {
-    id: newId(type === 'IN' ? 'T' : 'O'), type: type, name: sel.name, otherName: sel.other || '', pin: sel.pin,
-    driver: sel.driver, vehicle: type === 'IN' ? sel.vehicle : (o ? o.vehicle : ''), ts: ts, manual: !!manualHHmm, loc: loc
+    id: newId(type === 'IN' ? 'T' : 'O'), type: type, key: KEY, driver: me.driver, vehicle: type === 'IN' ? sel.vehicle : (o ? o.vehicle : ''), ts: ts, manual: !!manualHHmm, loc: loc
   };
   const q = queue(); q.push(ev); setQueue(q);
   const open = getOpen();
-  if (type === 'IN') open[sel.driver] = { vehicle: ev.vehicle, ts: ts }; else delete open[sel.driver];
+  if (type === 'IN') open[KEY] = { vehicle: ev.vehicle, ts: ts }; else delete open[KEY];
   setOpen(open);
 
   busy(true, 'Syncing…');
@@ -237,10 +207,10 @@ async function tap(type, manualHHmm) {
     ? (type === 'IN' ? 'IN at ' + fmtTime(ts) : 'OUT at ' + fmtTime(ts))
     : 'Not saved';
   $('done-sub').textContent = ok
-    ? (ev.vehicle ? ev.vehicle + ' · ' : '') + (sel.other || sel.name) + (manualHHmm ? '' : (loc ? ' · location saved' : ' · location not available'))
+    ? (ev.vehicle ? ev.vehicle + ' · ' : '') + me.driver + (manualHHmm ? '' : (loc ? ' · location saved' : ' · location not available'))
     : r.message;
   const s = $('done-sync');
-  if (!ok) { s.className = 'banner b-err'; s.textContent = 'Check your PIN and try again, or tell Taurean.'; }
+  if (!ok) { s.className = 'banner b-err'; s.textContent = 'Tell Taurean.'; }
   else if (r && (r.status === 'ok' || r.status === 'duplicate')) { s.className = 'banner b-ok'; s.textContent = 'Synced to the office sheet.'; }
   else { s.className = 'banner b-off'; s.textContent = 'Saved on this phone. It will sync when you have data or Wi-Fi.'; }
   show('s-done');
@@ -263,10 +233,10 @@ async function trySync() {
       const x = res[ev.id];
       if (!x || x.status === 'retry') return keep.push(ev);
       if (x.status === 'rejected') {
-        notes.push('Not saved: ' + (ev.otherName || ev.name) + ' ' + ev.type + ' at ' + fmtTime(ev.ts) + ' ' + fmtDate(ev.ts) + '. ' + x.message);
+        notes.push('Not saved: ' + ev.driver + ' ' + ev.type + ' at ' + fmtTime(ev.ts) + ' ' + fmtDate(ev.ts) + '. ' + x.message);
         if (ev.type === 'IN') {
           const o = getOpen();
-          if (o[ev.driver] && o[ev.driver].ts === ev.ts) { delete o[ev.driver]; setOpen(o); }
+          if (o[ev.key] && o[ev.key].ts === ev.ts) { delete o[ev.key]; setOpen(o); }
         }
       }
     });
@@ -280,10 +250,7 @@ async function trySync() {
 
 /* ---------- admin ---------- */
 function startAdmin() {
-  padMode = 'admin';
-  sel = { pin: '' };
-  $('pin-title').textContent = 'Admin PIN';
-  $('other-name').classList.add('hidden');
+  clearTimeout(doneTimer);
   $('pin-err').textContent = '';
   resetPin();
   show('s-pin');
@@ -291,7 +258,6 @@ function startAdmin() {
 function thisMonth() { const d = new Date(); return d.getFullYear() + '-' + pad2(d.getMonth() + 1); }
 
 async function adminLogin() {
-  const pin = sel.pin;
   busy(true, 'Loading…');
   try {
     const m = thisMonth();
@@ -397,7 +363,7 @@ $('btn-earlier').onclick = () => { const v = $('earlier').value; if (!v) { $('tr
 $('btn-other-out').onclick = () => {
   if (!confirmBox()) return;
   // Trip was started on another phone: send an OUT; the sheet matches it to the open trip
-  const o = getOpen(); o[sel.driver] = { vehicle: '', ts: 0 }; setOpen(o); tap('OUT');
+  const o = getOpen(); o[KEY] = { vehicle: '', ts: 0 }; setOpen(o); tap('OUT');
 };
 function confirmBox() { return window.confirm('Tap OUT for the trip you started on another phone?'); }
 $('btn-load').onclick = loadMonth;

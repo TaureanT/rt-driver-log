@@ -65,24 +65,17 @@
   <div id="b-clock" class="banner b-err hidden"></div>
   <div id="b-notices"></div>
 
-  <!-- Not connected yet -->
-  <section id="s-setup" class="hidden">
-    <p class="lead">Almost ready</p>
-    <p>The app isn't connected to the Google Sheet yet. Open it once with data or Wi-Fi. If this keeps showing, ask Taurean.</p>
+  <!-- Loading / no link -->
+  <section id="s-nolink" class="hidden">
+    <p class="lead" id="nolink-title">Open your personal link</p>
+    <p id="nolink-msg">This app only works from the personal link Taurean sent you on WhatsApp. Open that link, then add it to your home screen.</p>
     <button class="mid" onclick="boot()">Try again</button>
+    <p><button class="link" onclick="startAdmin()">Admin</button></p>
   </section>
 
-  <!-- Pick driver -->
-  <section id="s-home" class="hidden">
-    <p class="lead">Who's driving?</p>
-    <div id="drivers" class="grid"></div>
-    <button class="link" onclick="startAdmin()">Admin</button>
-  </section>
-
-  <!-- PIN -->
+  <!-- Admin PIN -->
   <section id="s-pin" class="hidden">
-    <p class="lead" id="pin-title"></p>
-    <input id="other-name" class="text hidden" placeholder="Type your name" maxlength="40" autocomplete="off">
+    <p class="lead">Admin PIN</p>
     <div class="dots" id="dots"><span></span><span></span><span></span><span></span></div>
     <div class="pad" id="pad"></div>
     <p class="err" id="pin-err"></p>
@@ -92,7 +85,6 @@
   <!-- Trip -->
   <section id="s-trip" class="hidden">
     <p class="lead" id="hello"></p>
-    <p id="unverified" class="banner b-off hidden">No signal, so your PIN will be checked when the phone syncs.</p>
     <div id="open-box" class="hidden">
       <div class="warn" id="open-msg"></div>
       <button class="big red" id="btn-out">OUT &ndash; I've stopped driving</button>
@@ -110,7 +102,7 @@
       <button class="link" id="btn-other-out">I started on another phone &ndash; tap OUT</button>
     </div>
     <p class="err" id="trip-err"></p>
-    <button class="link" onclick="goHome()">&larr; Cancel</button>
+    <p style="margin-top:40px"><button class="link" onclick="startAdmin()">Admin</button></p>
   </section>
 
   <!-- Done -->

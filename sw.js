@@ -1,5 +1,5 @@
 /* RT Driver Log service worker: lets the app open with no data. Bump VERSION after changing any file. */
-const VERSION = 'rt-driver-log-v1';
+const VERSION = 'rt-driver-log-v2';
 const ASSETS = ['./', './index.html', './app.js', './manifest.webmanifest', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', e => {

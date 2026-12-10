@@ -1,0 +1,311 @@
+/**
+ * RT Driver Log - back end (Google Apps Script)
+ * RT Products & Projects
+ *
+ * 1. Paste into Extensions > Apps Script of the "RT Driver Log" Google Sheet.
+ * 2. Run setup() once (it creates the tabs, 5 driver links and an admin PIN).
+ * 3. Deploy > New deployment > Web app: Execute as "Me", Who has access "Anyone".
+ * 4. Put the Web app URL into app.js (API_URL) on GitHub.
+ */
+const TZ = 'Africa/Johannesburg';
+const TRIPS = 'Trips', DRIVERS = 'Drivers', VEHICLES = 'Vehicles', SETTINGS = 'Settings', PROBLEMS = 'Problems';
+const HEAD = ['Trip ID', 'Driver', 'Vehicle', 'Time In', 'In Location', 'Time Out', 'Out Location',
+              'Duration (h:mm)', 'Notes', 'Out Event ID'];
+const C = { ID: 0, DRIVER: 1, VEH: 2, IN: 3, INLOC: 4, OUT: 5, OUTLOC: 6, DUR: 7, NOTES: 8, OUTID: 9 };
+const OFFLINE_AFTER_MS = 3 * 60 * 1000;   // tap synced more than 3 min after it happened = "recorded offline"
+const CLOCK_AHEAD_MS = 5 * 60 * 1000;     // phone time more than 5 min in the future = wrong clock
+const APP_URL = 'https://taureant.github.io/rt-driver-log/';
+const DRIVER_HEAD = ['Slot', 'Driver name', 'Active (Y/N)', 'Link code (do not edit)', 'Personal link (send this)'];
+
+/* Menu in the sheet: Driver Log > ... */
+function onOpen() {
+  SpreadsheetApp.getUi().createMenu('Driver Log')
+    .addItem('Add a driver slot', 'addDriverSlot')
+    .addItem('Give selected driver a new link', 'newLinkForSelected')
+    .addToUi();
+}
+
+/* ================= One-time setup (run from the editor) ================= */
+function setup() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  ss.setSpreadsheetTimeZone(TZ);
+
+  const t = sheet_(TRIPS, HEAD);
+  t.getRange('A:A').setNumberFormat('@');
+  t.getRange('D:D').setNumberFormat('yyyy-mm-dd hh:mm');
+  t.getRange('F:F').setNumberFormat('yyyy-mm-dd hh:mm');
+  t.getRange('H:H').setNumberFormat('@');
+  t.getRange('J:J').setNumberFormat('@');
+
+  setupDrivers_();
+
+  const v = sheet_(VEHICLES, ['Vehicle', 'Active (Y/N)']);
+  if (v.getLastRow() < 2) v.getRange(2, 1, 2, 2).setValues([['Opel Corsa', 'Y'], ['Nissan NP200', 'Y']]);
+
+  const s = sheet_(SETTINGS, ['Setting', 'Value']);
+  s.getRange('B:B').setNumberFormat('@');
+  if (s.getLastRow() < 2) s.getRange(2, 1, 1, 2).setValues([['Admin PIN', randPin_()]]);
+
+  const p = sheet_(PROBLEMS, ['Synced at', 'Driver', 'Tap', 'Vehicle', 'Phone time', 'Problem']);
+  p.getRange('A:A').setNumberFormat('yyyy-mm-dd hh:mm');
+  p.getRange('E:E').setNumberFormat('yyyy-mm-dd hh:mm');
+
+  const blank = ss.getSheetByName('Sheet1');
+  if (blank && blank.getLastRow() === 0 && ss.getSheets().length > 1) ss.deleteSheet(blank);
+  ss.setActiveSheet(ss.getSheetByName(DRIVERS));
+}
+
+function setupDrivers_() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let d = ss.getSheetByName(DRIVERS);
+  if (d && String(d.getRange(1, 1).getValue()) === 'Slot') return;   // already the link layout
+  if (d) ss.deleteSheet(d);                                           // old PIN layout: rebuild
+  d = sheet_(DRIVERS, DRIVER_HEAD);
+  d.getRange('A:D').setNumberFormat('@');
+  const names = ['Taurean', 'Duncan', '', '', ''];
+  for (let i = 0; i < 5; i++) writeSlot_(d, i + 2, 'Driver ' + (i + 1), names[i], names[i] ? 'Y' : 'N');
+  d.setColumnWidth(1, 80); d.setColumnWidth(2, 160); d.setColumnWidth(3, 100); d.setColumnWidth(4, 230); d.setColumnWidth(5, 520);
+  d.getRange('D:D').setFontColor('#999999');
+  ss.setActiveSheet(d);
+}
+function writeSlot_(d, r, slot, name, active) {
+  d.getRange(r, 1, 1, 4).setValues([[slot, name, active, newKey_()]]);
+  d.getRange(r, 3).setDataValidation(SpreadsheetApp.newDataValidation().requireValueInList(['Y', 'N'], true).build());
+  d.getRange(r, 5).setFormula('=IF(B' + r + '="","","' + APP_URL + '?k="&D' + r + ')');
+}
+function newKey_() { return (Utilities.getUuid() + Utilities.getUuid()).replace(/-/g, '').slice(0, 24); }
+
+function addDriverSlot() {
+  const d = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(DRIVERS);
+  const r = d.getLastRow() + 1;
+  writeSlot_(d, r, 'Driver ' + (r - 1), '', 'N');
+  SpreadsheetApp.getUi().alert('Driver ' + (r - 1) + ' added on row ' + r + '. Type the name, set Active to Y, then send the link in column E.');
+}
+function newLinkForSelected() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet(), d = ss.getSheetByName(DRIVERS), ui = SpreadsheetApp.getUi();
+  const cell = ss.getActiveRange();
+  if (!cell || cell.getSheet().getName() !== DRIVERS || cell.getRow() < 2 || cell.getRow() > d.getLastRow()) {
+    return ui.alert('Click a cell in the driver\'s row on the Drivers tab first.');
+  }
+  const r = cell.getRow();
+  if (ui.alert('Give ' + (d.getRange(r, 2).getValue() || d.getRange(r, 1).getValue()) + ' a new link? The old link stops working.', ui.ButtonSet.YES_NO) !== ui.Button.YES) return;
+  d.getRange(r, 4).setValue(newKey_());
+  ui.alert('Done. Send the new link from column E.');
+}
+
+function sheet_(name, head) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let sh = ss.getSheetByName(name);
+  if (!sh) sh = ss.insertSheet(name);
+  if (sh.getLastRow() === 0) {
+    sh.getRange(1, 1, 1, head.length).setValues([head]).setFontWeight('bold').setBackground('#e8eef7');
+    sh.setFrozenRows(1);
+  }
+  return sh;
+}
+function randPin_() { return String(Math.floor(1000 + Math.random() * 9000)); }
+
+/* ================= Web API ================= */
+function doGet(e) {
+  const a = (e && e.parameter && e.parameter.action) || '';
+  return json_({ ok: true, app: 'RT Driver Log API' });
+}
+
+function doPost(e) {
+  let req;
+  try { req = JSON.parse(e.postData.contents); } catch (x) { return json_({ error: 'Bad request' }); }
+  try {
+    switch (req.action) {
+      case 'me': return json_(me_(req));
+      case 'sync': return json_(sync_(Array.isArray(req.events) ? req.events.slice(0, 200) : []));
+      case 'adminMonth': return json_({ rows: adminMonth_(req.pin, req.month) });
+      default: return json_({ error: 'Unknown action' });
+    }
+  } catch (err) {
+    return json_({ error: String((err && err.message) || err), inactive: !!(err && err.inactive) });
+  }
+}
+function json_(o) { return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON); }
+
+/* ================= Helpers ================= */
+function list_(name) {
+  const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(name);
+  if (!sh || sh.getLastRow() < 2) return [];
+  return sh.getRange(2, 1, sh.getLastRow() - 1, sh.getLastColumn()).getValues();
+}
+function yes_(v) { return String(v).trim().toUpperCase() !== 'N'; }
+function fmt_(d, p) { return Utilities.formatDate(d, TZ, p); }
+function dur_(a, b) {
+  const m = Math.max(0, Math.round((b - a) / 60000));
+  return Math.floor(m / 60) + ':' + ('0' + (m % 60)).slice(-2);
+}
+function join_(a, b) {
+  const parts = String(a || '').split(' | ').map(s => s.trim()).filter(Boolean);
+  String(b || '').split(' | ').map(s => s.trim()).filter(Boolean).forEach(s => { if (parts.indexOf(s) < 0) parts.push(s); });
+  return parts.join(' | ');
+}
+function hasLoc_(loc) { return !!(loc && isFinite(Number(loc.lat)) && isFinite(Number(loc.lng)) && loc.lat !== null); }
+function locStr_(loc) {
+  if (!hasLoc_(loc)) return 'Not shared';
+  const acc = Number(loc.acc) || 0;
+  return 'https://maps.google.com/?q=' + Number(loc.lat).toFixed(5) + ',' + Number(loc.lng).toFixed(5) +
+    (acc > 150 ? ' (±' + Math.round(acc) + 'm)' : '');
+}
+
+/* Admin PIN: 5 wrong tries locks admin for 10 minutes */
+function guard_(key) {
+  const n = Number(CacheService.getScriptCache().get('fail_' + key) || 0);
+  if (n >= 5) throw new Error('Too many wrong PINs. Try again in 10 minutes.');
+}
+function fail_(key) {
+  const c = CacheService.getScriptCache();
+  c.put('fail_' + key, String(Number(c.get('fail_' + key) || 0) + 1), 600);
+  throw new Error('Wrong PIN.');
+}
+function clear_(key) { CacheService.getScriptCache().remove('fail_' + key); }
+function pinOk_(stored, given) { return String(stored).trim().padStart(4, '0') === String(given || '').trim(); }
+
+/* A driver is identified by the secret code in his personal link */
+function driverByKey_(key) {
+  key = String(key || '').trim();
+  const row = key.length >= 16 ? list_(DRIVERS).find(r => String(r[3]).trim() === key) : null;
+  const name = row ? String(row[1]).trim() : '';
+  if (!row || !name || String(row[2]).trim().toUpperCase() !== 'Y') {
+    const e = new Error('This link is not active. Ask Taurean for your personal link.'); e.inactive = true; throw e;
+  }
+  return name;
+}
+
+function openFor_(rows, pred) {
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const r = rows[i];
+    if (r[C.IN] instanceof Date && !r[C.OUT] && pred(r)) return i;
+  }
+  return -1;
+}
+
+/* ================= Actions ================= */
+function getConfig_() {
+  return {
+    vehicles: list_(VEHICLES).filter(r => String(r[0]).trim() && yes_(r[1])).map(r => String(r[0]).trim()),
+    serverTime: Date.now()
+  };
+}
+
+function me_(req) {
+  const driver = driverByKey_(req.key);
+  const rows = list_(TRIPS);
+  const i = openFor_(rows, r => r[C.DRIVER] === driver);
+  return {
+    driver: driver,
+    open: i < 0 ? null : { vehicle: String(rows[i][C.VEH]), ts: rows[i][C.IN].getTime() },
+    vehicles: getConfig_().vehicles,
+    serverTime: Date.now()
+  };
+}
+
+/* Each tap from a phone is an "event". Events are applied in time order and
+   are safe to resend: an event already on the sheet is reported as duplicate. */
+function sync_(events) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(25000);
+  const results = [];
+  try {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const sh = ss.getSheetByName(TRIPS);
+    const n = sh.getLastRow();
+    const rows = n < 2 ? [] : sh.getRange(2, 1, n - 1, HEAD.length).getValues();
+    const vehicles = getConfig_().vehicles;
+    const now = new Date();
+
+    events.filter(ev => ev && ev.id && isFinite(Number(ev.ts)))
+      .sort((a, b) => Number(a.ts) - Number(b.ts))
+      .forEach(ev => {
+        const id = String(ev.id).slice(0, 40);
+        try {
+          if (ev.type === 'IN' && rows.some(r => r[C.ID] === id)) return results.push({ id: id, status: 'duplicate' });
+          if (ev.type === 'OUT' && rows.some(r => r[C.OUTID] === id)) return results.push({ id: id, status: 'duplicate' });
+
+          const driver = driverByKey_(ev.key);
+          const ts = new Date(Number(ev.ts));
+          if (now - ts > 40 * 24 * 3600 * 1000) throw new Error('Tap is more than 40 days old.');
+
+          let flags = '';
+          if (now - ts > OFFLINE_AFTER_MS) flags = join_(flags, 'Recorded offline on phone, synced ' + fmt_(now, 'yyyy-MM-dd HH:mm'));
+          if (ts - now > CLOCK_AHEAD_MS) flags = join_(flags, 'CHECK: phone clock was ahead (' + fmt_(now, 'HH:mm') + ' real time)');
+
+          if (ev.type === 'IN') {
+            const vehicle = String(ev.vehicle || '');
+            if (vehicles.indexOf(vehicle) < 0) throw new Error('Unknown vehicle "' + vehicle + '".');
+
+            // Driver forgot to tap OUT on his previous trip
+            const k = openFor_(rows, r => r[C.DRIVER] === driver);
+            if (k >= 0 && rows[k][C.IN] < ts) closeFlagged_(sh, rows, k, ts, 'CHECK: ' + driver + ' never tapped OUT. Closed at his next IN. Use GPS report.');
+            // Someone else still "has" this vehicle
+            const j = openFor_(rows, r => r[C.VEH] === vehicle);
+            if (j >= 0 && rows[j][C.IN] < ts) closeFlagged_(sh, rows, j, ts, 'CHECK: ' + rows[j][C.DRIVER] + ' never tapped OUT. Closed when ' + driver + ' started this vehicle. Use GPS report.');
+
+            const row = [id, driver, vehicle, ts, locStr_(ev.loc), '', '', '', flags, ''];
+            sh.appendRow(row);
+            rows.push(row);
+          } else if (ev.type === 'OUT') {
+            const i = openFor_(rows, r => r[C.DRIVER] === driver);
+            if (i < 0) throw new Error('OUT tapped but no open trip found for ' + driver + '.');
+            if (ts <= rows[i][C.IN]) throw new Error('OUT time is before the trip started.');
+            let outLoc = locStr_(ev.loc);
+            if (ev.manual) {
+              flags = join_(flags, 'Forgot to tap OUT - driver entered stop time later. Check GPS report.');
+              outLoc = 'Not recorded (entered later)';
+            }
+            const vals = [ts, outLoc, dur_(rows[i][C.IN], ts), join_(rows[i][C.NOTES], flags), id];
+            sh.getRange(i + 2, C.OUT + 1, 1, 5).setValues([vals]);
+            rows[i][C.OUT] = ts; rows[i][C.OUTLOC] = outLoc; rows[i][C.DUR] = vals[2]; rows[i][C.NOTES] = vals[3]; rows[i][C.OUTID] = id;
+          } else {
+            throw new Error('Unknown tap type.');
+          }
+          results.push({ id: id, status: 'ok' });
+        } catch (err) {
+          logProblem_(ev, String((err && err.message) || err));
+          results.push({ id: id, status: 'rejected', message: String((err && err.message) || err) });
+        }
+      });
+    return { results: results, serverTime: Date.now() };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function closeFlagged_(sh, rows, i, ts, note) {
+  const vals = [ts, 'Not tapped out', dur_(rows[i][C.IN], ts), join_(rows[i][C.NOTES], note), 'auto'];
+  sh.getRange(i + 2, C.OUT + 1, 1, 5).setValues([vals]);
+  rows[i][C.OUT] = ts; rows[i][C.OUTLOC] = vals[1]; rows[i][C.DUR] = vals[2]; rows[i][C.NOTES] = vals[3]; rows[i][C.OUTID] = 'auto';
+}
+
+function logProblem_(ev, msg) {
+  const sh = sheet_(PROBLEMS, ['Synced at', 'Driver', 'Tap', 'Vehicle', 'Phone time', 'Problem']);
+  const row = list_(DRIVERS).find(r => String(r[3]).trim() === String(ev.key || '').trim());
+  const who = row ? (String(row[1]).trim() || String(row[0])) : 'Unknown link';
+  sh.appendRow([new Date(), who, String(ev.type || ''), String(ev.vehicle || ''),
+    isFinite(Number(ev.ts)) ? new Date(Number(ev.ts)) : '', msg]);
+}
+
+/* ================= Admin ================= */
+function adminMonth_(pin, month) {
+  guard_('admin');
+  const row = list_(SETTINGS).find(r => String(r[0]).trim() === 'Admin PIN');
+  if (!row || !pinOk_(row[1], pin)) fail_('admin');
+  clear_('admin');
+  if (!/^\d{4}-\d{2}$/.test(String(month))) throw new Error('Pick a month.');
+  return list_(TRIPS)
+    .filter(r => r[C.IN] instanceof Date && fmt_(r[C.IN], 'yyyy-MM') === month)
+    .map(r => {
+      const inD = r[C.IN], outD = r[C.OUT] instanceof Date ? r[C.OUT] : null;
+      let timeOut = 'STILL OPEN';
+      if (outD) timeOut = fmt_(outD, 'HH:mm') + (fmt_(outD, 'yyyyMMdd') !== fmt_(inD, 'yyyyMMdd') ? ' (' + fmt_(outD, 'd MMM') + ')' : '');
+      return {
+        date: fmt_(inD, 'yyyy-MM-dd'), day: fmt_(inD, 'EEE'), driver: String(r[C.DRIVER]), vehicle: String(r[C.VEH]),
+        timeIn: fmt_(inD, 'HH:mm'), timeOut: timeOut, duration: String(r[C.DUR] || ''),
+        inLoc: String(r[C.INLOC] || ''), outLoc: String(r[C.OUTLOC] || ''), notes: String(r[C.NOTES] || '')
+      };
+    });
+}
