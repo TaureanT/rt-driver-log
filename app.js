@@ -375,5 +375,13 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden) tryS
 setInterval(trySync, 60000);
 setInterval(() => { $('clock').textContent = fmtTime(Date.now()); }, 1000);
 $('clock').textContent = fmtTime(Date.now());
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+if ('serviceWorker' in navigator) {
+  // When a new version of the app arrives, reload once so the phone uses it straight away
+  const hadController = !!navigator.serviceWorker.controller;
+  let reloaded = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (hadController && !reloaded) { reloaded = true; location.reload(); }
+  });
+  navigator.serviceWorker.register('sw.js').then(r => r.update()).catch(() => {});
+}
 boot();

@@ -45,6 +45,9 @@ function setup() {
   const s = sheet_(SETTINGS, ['Setting', 'Value']);
   s.getRange('B:B').setNumberFormat('@');
   if (s.getLastRow() < 2) s.getRange(2, 1, 1, 2).setValues([['Admin PIN', randPin_()]]);
+  ensureSetting_('Notify channel (ntfy)', 'rt-driver-' + newKey_().slice(0, 16));
+  ensureSetting_('No pop-ups for driver', 'Taurean');
+  ensureSetting_('Pop-ups on (Y/N)', 'Y');
 
   const p = sheet_(PROBLEMS, ['Synced at', 'Driver', 'Tap', 'Vehicle', 'Phone time', 'Problem']);
   p.getRange('A:A').setNumberFormat('yyyy-mm-dd hh:mm');
@@ -103,6 +106,33 @@ function sheet_(name, head) {
   }
   return sh;
 }
+function ensureSetting_(name, value) {
+  const s = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SETTINGS);
+  if (list_(SETTINGS).some(r => String(r[0]).trim() === name)) return;
+  s.appendRow([name, value]);
+}
+function setting_(name) {
+  const r = list_(SETTINGS).find(x => String(x[0]).trim() === name);
+  return r ? String(r[1]).trim() : '';
+}
+
+/* ---------- Pop-up notifications via the free ntfy app ---------- */
+function notify_(items) {
+  if (!items.length || setting_('Pop-ups on (Y/N)').toUpperCase() !== 'Y') return;
+  const topic = setting_('Notify channel (ntfy)');
+  if (!topic) return;
+  const skip = setting_('No pop-ups for driver').toLowerCase();
+  const reqs = items.filter(n => !skip || n.driver.toLowerCase() !== skip || n.problem).map(n => ({
+    url: 'https://ntfy.sh/', method: 'post', contentType: 'application/json', muteHttpExceptions: true,
+    payload: JSON.stringify({ topic: topic, title: n.title, message: n.message, tags: [n.tag], priority: n.problem ? 4 : 3 })
+  }));
+  if (!reqs.length) return;
+  try { UrlFetchApp.fetchAll(reqs); } catch (e) { /* a missed pop-up must never block saving trips */ }
+}
+function testPopup() {
+  notify_([{ driver: '__test__', title: 'RT Driver Log', message: 'Test pop-up: notifications are working.', tag: 'white_check_mark' }]);
+}
+
 function randPin_() { return String(Math.floor(1000 + Math.random() * 9000)); }
 
 /* ================= Web API ================= */
@@ -209,7 +239,7 @@ function me_(req) {
 function sync_(events) {
   const lock = LockService.getScriptLock();
   lock.waitLock(25000);
-  const results = [];
+  const results = [], pops = [];
   try {
     const ss = SpreadsheetApp.getActiveSpreadsheet();
     const sh = ss.getSheetByName(TRIPS);
@@ -240,14 +270,16 @@ function sync_(events) {
 
             // Driver forgot to tap OUT on his previous trip
             const k = openFor_(rows, r => r[C.DRIVER] === driver);
-            if (k >= 0 && rows[k][C.IN] < ts) closeFlagged_(sh, rows, k, ts, 'CHECK: ' + driver + ' never tapped OUT. Closed at his next IN. Use GPS report.');
+            if (k >= 0 && rows[k][C.IN] < ts) closeFlagged_(sh, rows, k, ts, 'CHECK: ' + driver + ' never tapped OUT. Closed at his next IN. Use GPS report.', pops);
             // Someone else still "has" this vehicle
             const j = openFor_(rows, r => r[C.VEH] === vehicle);
-            if (j >= 0 && rows[j][C.IN] < ts) closeFlagged_(sh, rows, j, ts, 'CHECK: ' + rows[j][C.DRIVER] + ' never tapped OUT. Closed when ' + driver + ' started this vehicle. Use GPS report.');
+            if (j >= 0 && rows[j][C.IN] < ts) closeFlagged_(sh, rows, j, ts, 'CHECK: ' + rows[j][C.DRIVER] + ' never tapped OUT. Closed when ' + driver + ' started this vehicle. Use GPS report.', pops);
 
             const row = [id, driver, vehicle, ts, locStr_(ev.loc), '', '', '', flags, ''];
             sh.appendRow(row);
             rows.push(row);
+            pops.push({ driver: driver, title: driver + ' IN', tag: 'blue_car', problem: false,
+              message: vehicle + ' · ' + fmt_(ts, 'HH:mm') + (flags.indexOf('offline') >= 0 ? ' (recorded offline, synced ' + fmt_(now, 'HH:mm') + ')' : '') });
           } else if (ev.type === 'OUT') {
             const i = openFor_(rows, r => r[C.DRIVER] === driver);
             if (i < 0) throw new Error('OUT tapped but no open trip found for ' + driver + '.');
@@ -260,6 +292,9 @@ function sync_(events) {
             const vals = [ts, outLoc, dur_(rows[i][C.IN], ts), join_(rows[i][C.NOTES], flags), id];
             sh.getRange(i + 2, C.OUT + 1, 1, 5).setValues([vals]);
             rows[i][C.OUT] = ts; rows[i][C.OUTLOC] = outLoc; rows[i][C.DUR] = vals[2]; rows[i][C.NOTES] = vals[3]; rows[i][C.OUTID] = id;
+            pops.push({ driver: driver, title: driver + ' OUT', tag: 'checkered_flag', problem: !!ev.manual,
+              message: rows[i][C.VEH] + ' · ' + fmt_(ts, 'HH:mm') + ' · drove ' + vals[2] + 'h' +
+                (ev.manual ? ' · stop time entered later, check GPS' : (flags.indexOf('offline') >= 0 ? ' (recorded offline, synced ' + fmt_(now, 'HH:mm') + ')' : '')) });
           } else {
             throw new Error('Unknown tap type.');
           }
@@ -269,13 +304,16 @@ function sync_(events) {
           results.push({ id: id, status: 'rejected', message: String((err && err.message) || err) });
         }
       });
-    return { results: results, serverTime: Date.now() };
   } finally {
     lock.releaseLock();
   }
+  notify_(pops);
+  return { results: results, serverTime: Date.now() };
 }
 
-function closeFlagged_(sh, rows, i, ts, note) {
+function closeFlagged_(sh, rows, i, ts, note, pops) {
+  if (pops) pops.push({ driver: String(rows[i][C.DRIVER]), title: '⚠️ ' + rows[i][C.DRIVER] + ' never tapped OUT', tag: 'warning', problem: true,
+    message: rows[i][C.VEH] + ' trip from ' + fmt_(rows[i][C.IN], 'HH:mm') + ' was closed automatically. Check the GPS report.' });
   const vals = [ts, 'Not tapped out', dur_(rows[i][C.IN], ts), join_(rows[i][C.NOTES], note), 'auto'];
   sh.getRange(i + 2, C.OUT + 1, 1, 5).setValues([vals]);
   rows[i][C.OUT] = ts; rows[i][C.OUTLOC] = vals[1]; rows[i][C.DUR] = vals[2]; rows[i][C.NOTES] = vals[3]; rows[i][C.OUTID] = 'auto';
