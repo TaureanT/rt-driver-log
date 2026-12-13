@@ -55,10 +55,16 @@
   .sum div { background:#fff; border-radius:10px; padding:10px; }
   .sum b { display:block; font-size:18px; }
   .row2 { display:flex; gap:8px; } .row2 > * { flex:1; }
+  .tabs { display:flex; gap:8px; margin-bottom:14px; } .tabs button { flex:1; padding:12px; border:2px solid #d5dbe3; border-radius:12px; background:#fff; font-size:17px; font-weight:600; color:var(--text); }
+  .tabs button.on { border-color:var(--navy); background:#e6eef8; }
+  .drv { background:#fff; border-radius:14px; padding:12px; margin-bottom:12px; border-left:5px solid #d5dbe3; } .drv.on { border-left-color:var(--green); }
+  .drv input.text { margin:6px 0 8px; } .tog { display:block; font-size:17px; margin-bottom:10px; } .tog input { width:22px; height:22px; vertical-align:middle; }
+  .btns { display:flex; flex-wrap:wrap; gap:8px; } .btns .mid { flex:1; text-align:center; text-decoration:none; font-size:15px; padding:12px 8px; }
+  .mid.wa { background:#1f9d55; } .mid.light { background:#e6eef8; color:var(--navy); }
 </style>
 </head>
 <body>
-<header><h1>RT Driver Log</h1><div id="clock"></div></header>
+<header><h1 id="biz">Driver Log</h1><div id="clock"></div></header>
 <main>
   <div id="b-offline" class="banner b-off hidden">No signal. Taps are saved on this phone and will sync later.</div>
   <div id="b-pending" class="banner b-sync hidden"></div>
@@ -68,14 +74,24 @@
   <!-- Loading / no link -->
   <section id="s-nolink" class="hidden">
     <p class="lead" id="nolink-title">Open your personal link</p>
-    <p id="nolink-msg">This app only works from the personal link Taurean sent you on WhatsApp. Open that link, then add it to your home screen.</p>
+    <p id="nolink-msg">This app only works from the personal link your boss sent you on WhatsApp. Open that link, then add it to your home screen.</p>
     <button class="mid" onclick="boot()">Try again</button>
     <p><button class="link" onclick="startAdmin()">Admin</button></p>
   </section>
 
-  <!-- Admin PIN -->
+  <!-- Vehicle phone: pick driver -->
+  <section id="s-phone" class="hidden">
+    <p class="muted" style="margin:0">This phone is in</p>
+    <p class="lead" id="ph-vehicle" style="margin-top:2px"></p>
+    <div class="warn hidden" id="ph-open" style="margin-bottom:14px"></div>
+    <p>Who's driving? Tap your name.</p>
+    <div id="ph-drivers" class="grid"></div>
+    <p style="margin-top:40px"><button class="link" onclick="startAdmin()">Admin</button></p>
+  </section>
+
+  <!-- PIN pad (admin, or a driver on a vehicle phone) -->
   <section id="s-pin" class="hidden">
-    <p class="lead">Admin PIN</p>
+    <p class="lead" id="pin-title">Admin PIN</p>
     <div class="dots" id="dots"><span></span><span></span><span></span><span></span></div>
     <div class="pad" id="pad"></div>
     <p class="err" id="pin-err"></p>
@@ -85,12 +101,13 @@
   <!-- Trip -->
   <section id="s-trip" class="hidden">
     <p class="lead" id="hello"></p>
+    <p id="unverified" class="banner b-off hidden">No signal, so your PIN will be checked when the phone syncs.</p>
     <div id="open-box" class="hidden">
       <div class="warn" id="open-msg"></div>
       <button class="big red" id="btn-out">OUT &ndash; I've stopped driving</button>
       <details>
         <summary>I stopped earlier and forgot to tap OUT</summary>
-        <p class="muted">Enter the time you actually stopped. Taurean will see it was entered later.</p>
+        <p class="muted">Enter the time you actually stopped. Your boss will see it was entered later.</p>
         <input type="time" id="earlier">
         <button class="mid" id="btn-earlier">Save stop time</button>
       </details>
@@ -116,7 +133,22 @@
 
   <!-- Admin -->
   <section id="s-admin" class="hidden">
-    <p class="lead">Trips</p>
+    <div class="tabs"><button id="tab-trips" class="on">Trips</button><button id="tab-drivers">Drivers</button><button id="tab-vehicles">Vehicles</button></div>
+    <div id="adm-vehicles" class="hidden">
+      <p class="muted">Untick "In use" to retire a vehicle. Old trips keep its name.</p>
+      <p class="err" id="veh-err"></p>
+      <div id="veh-list"></div>
+      <div class="drv"><input class="text" id="veh-new" placeholder="New vehicle, e.g. Ranger" maxlength="30"><button class="mid" id="btn-add-vehicle" style="width:100%">+ Add vehicle</button></div>
+    </div>
+    <div id="adm-drivers" class="hidden">
+      <label class="muted" for="drv-mode">How drivers sign in</label>
+      <select id="drv-mode"><option value="LINK">Personal link on their own phone</option><option value="PIN">Name + PIN on the vehicle's phone</option></select>
+      <p class="muted" id="drv-help"></p>
+      <p class="err" id="drv-err"></p>
+      <div id="drv-list"></div>
+      <button class="mid light" id="btn-add-driver" style="width:100%">+ Add another driver</button>
+    </div>
+    <div id="adm-trips">
     <div class="row2">
       <input type="month" id="month">
       <select id="f-driver"><option value="">All drivers</option></select>
@@ -126,6 +158,7 @@
     <button class="mid navy" id="btn-xlsx" style="width:100%">Download Excel</button>
     <p class="muted">Rows shaded orange need checking against the GPS report.</p>
     <div class="tablewrap"><table><thead><tr><th>Date</th><th>Driver</th><th>Vehicle</th><th>In</th><th>Out</th><th>Time</th><th>Notes</th></tr></thead><tbody id="tbody"></tbody></table></div>
+    </div>
     <button class="link" onclick="goHome()">&larr; Exit admin</button>
   </section>
 </main>

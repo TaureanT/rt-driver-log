@@ -1,13 +1,21 @@
 'use strict';
 /* RT Driver Log - phone app. Works offline after the first open. */
 
-// >>> Paste your Apps Script Web app URL between the quotes (ends in /exec) <<<
-const API_URL = 'https://script.google.com/macros/s/AKfycbwoEUsdqYZzHhm_5_cguwUVL-gEs5FbXAbB5M89FZen7hGpNx7-jhuGeUvyWfk5hd_S/exec';
+// Each business has its own Google Sheet back end. Its ID comes in the link (?b=...).
+// Links without ?b= belong to RT Products & Projects (the original set-up).
+const DEFAULT_B = 'AKfycbwoEUsdqYZzHhm_5_cguwUVL-gEs5FbXAbB5M89FZen7hGpNx7-jhuGeUvyWfk5hd_S';
+const params = new URLSearchParams(location.search);
+const urlB = (params.get('b') || '').replace(/[^A-Za-z0-9_-]/g, '');
+try { if (urlB) localStorage.setItem('rt_b', JSON.stringify(urlB)); } catch (e) {}
+// A link with a driver code but no ?b= is an original RT link. Only a bare open (no code) falls back to the last business used.
+const B = urlB || (params.get('k') ? DEFAULT_B : (() => { try { return JSON.parse(localStorage.getItem('rt_b')) || DEFAULT_B; } catch (e) { return DEFAULT_B; } })());
+const API_URL = 'https://script.google.com/macros/s/' + B + '/exec';
+const NS = B === DEFAULT_B ? '' : B.slice(0, 12) + ':';   // keeps each business's data on the phone separate
 
 const $ = id => document.getElementById(id);
 const store = {
-  get(k, d) { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch (e) { return d; } },
-  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
+  get(k, d) { try { const v = localStorage.getItem(NS + k); return v ? JSON.parse(v) : d; } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem(NS + k, JSON.stringify(v)); } catch (e) {} }
 };
 const queue = () => store.get('rt_queue', []);
 const setQueue = q => store.set('rt_queue', q);
@@ -15,15 +23,23 @@ const getOpen = () => store.get('rt_open', {});
 const setOpen = o => store.set('rt_open', o);
 
 // The driver's secret code comes from his personal link (?k=...). Remember it for this phone.
-const urlKey = new URLSearchParams(location.search).get('k');
-if (urlKey) store.set('rt_key', urlKey);
-const KEY = urlKey || store.get('rt_key', '');
+const urlKey = params.get('k');
+const urlV = params.get('v');
+if (urlKey) { store.set('rt_key', urlKey); store.set('rt_mode', 'link'); }
+if (urlV) { store.set('rt_vkey', urlV); store.set('rt_mode', 'phone'); }
+// A vehicle phone (?v=...) stays in one vehicle; drivers pick their name and enter a PIN on it
+const VKEY = urlV || (!urlKey && store.get('rt_mode', '') === 'phone' ? store.get('rt_vkey', '') : '');
+const KEY = VKEY ? '' : (urlKey || store.get('rt_key', ''));
+let PH = VKEY ? store.get('rt_phone_' + VKEY, null) : null;   // { vehicle, drivers }
 let me = store.get('rt_me_' + KEY, null);   // { driver, vehicles }
 let sel = {};
 let pin = '';
+let padMode = 'admin';
+const curKey = () => VKEY ? 'p:' + sel.name : KEY;          // whose trip this is, on this phone
+const curDriver = () => VKEY ? sel.name : me.driver;
 let syncing = false;
 let doneTimer = null;
-let adminPin = '', adminRows = [];
+let adminPin = '', adminRows = [], adminDrivers = [], adminOpened = false, adminPinMode = false;
 
 /* ---------- small helpers ---------- */
 function show(id) {
@@ -91,6 +107,12 @@ function clockCheck(serverTime) {
 }
 
 /* ---------- start up ---------- */
+function setBiz(name) {
+  if (name === undefined) return;
+  store.set('rt_biz', name || '');
+  $('biz').textContent = (name ? name + ' · ' : '') + 'Driver Log';
+}
+setBiz(store.get('rt_biz', B === DEFAULT_B ? 'RT' : ''));
 function noLink(title, msg) {
   $('nolink-title').textContent = title;
   $('nolink-msg').textContent = msg;
@@ -98,11 +120,14 @@ function noLink(title, msg) {
 }
 async function boot() {
   renderBanners();
-  if (!KEY) return noLink('Open your personal link', 'This app only works from the personal link Taurean sent you on WhatsApp. Open that link, then add it to your home screen.');
+  if (params.has('admin') && !adminOpened) { adminOpened = true; return startAdmin(); }
+  if (VKEY) return bootPhone();
+  if (!KEY) return noLink('Open your personal link', 'This app only works from the personal link your boss sent you on WhatsApp. Open that link, then add it to your home screen.');
   busy(true, 'Loading…');
   try {
     const r = await api({ action: 'me', key: KEY }, 8000);
     me = { driver: r.driver, vehicles: r.vehicles };
+    setBiz(r.biz);
     store.set('rt_me_' + KEY, me);
     clockCheck(r.serverTime);
     // Trust the sheet, unless this phone still has unsynced taps
@@ -125,9 +150,81 @@ async function boot() {
   trySync();
 }
 
+async function bootPhone() {
+  busy(true, 'Loading…');
+  try {
+    const r = await api({ action: 'phone', vkey: VKEY }, 8000);
+    PH = { vehicle: r.vehicle, drivers: r.drivers };
+    store.set('rt_phone_' + VKEY, PH);
+    setBiz(r.biz);
+    clockCheck(r.serverTime);
+    if (!queue().length) {   // trust the sheet for who is driving this vehicle, unless taps are waiting
+      const o = getOpen();
+      Object.keys(o).forEach(k => { if (k.indexOf('p:') === 0 && o[k].vehicle === r.vehicle) delete o[k]; });
+      if (r.open) o['p:' + r.open.driver] = { vehicle: r.vehicle, ts: r.open.ts };
+      setOpen(o);
+    }
+  } catch (e) {
+    if (e.server) { busy(false); store.set('rt_phone_' + VKEY, null); PH = null; return noLink('Phone link not active', e.message); }
+  }
+  busy(false);
+  if (!PH) return noLink('No signal', 'Open the app once with data or Wi-Fi to set up this vehicle phone.');
+  phoneScreen();
+  trySync();
+}
+function phoneScreen() {
+  sel = {}; pin = '';
+  $('ph-vehicle').textContent = PH.vehicle;
+  const o = getOpen();
+  const drivingKey = Object.keys(o).find(k => k.indexOf('p:') === 0 && o[k].vehicle === PH.vehicle);
+  const driving = drivingKey ? drivingKey.slice(2) : '';
+  $('ph-open').textContent = driving ? driving + ' is driving since ' + fmtTime(o[drivingKey].ts) +
+    (sameDay(o[drivingKey].ts, Date.now()) ? '' : ' on ' + fmtDate(o[drivingKey].ts)) + '. ' + driving + ': tap your name to end the trip.' : '';
+  $('ph-open').classList.toggle('hidden', !driving);
+  const g = $('ph-drivers'); g.textContent = '';
+  if (!PH.drivers.length) g.appendChild(el('p', 'muted', 'No drivers set up yet. Ask your boss to add drivers with a PIN.'));
+  PH.drivers.forEach(n => {
+    const b = el('button', 'choice' + (n === driving ? ' on' : ''), n);
+    b.onclick = () => { sel = { name: n }; padMode = 'driver'; $('pin-title').textContent = n + ', enter your PIN'; $('pin-err').textContent = ''; resetPin(); show('s-pin'); };
+    g.appendChild(b);
+  });
+  renderBanners();
+  show('s-phone');
+}
+async function phoneLogin() {
+  sel.pin = pin;
+  const hashKey = await sha(sel.name + '|' + pin);
+  busy(true, 'Checking PIN…');
+  try {
+    const r = await api({ action: 'pinCheck', vkey: VKEY, name: sel.name, pin: pin }, 8000);
+    sel.verified = true;
+    const h = store.get('rt_pins', {}); h[sel.name] = hashKey; store.set('rt_pins', h);
+    clockCheck(r.serverTime);
+    if (!queue().some(e => e.okey === 'p:' + sel.name)) {
+      const o = getOpen();
+      if (r.open) o['p:' + sel.name] = { vehicle: r.open.vehicle, ts: r.open.ts }; else delete o['p:' + sel.name];
+      setOpen(o);
+    }
+  } catch (e) {
+    if (e.server) { busy(false); $('pin-err').textContent = e.message; return resetPin(); }
+    const saved = store.get('rt_pins', {})[sel.name];
+    if (saved && hashKey && saved !== hashKey) { busy(false); $('pin-err').textContent = 'Wrong PIN.'; return resetPin(); }
+    sel.verified = !!saved;
+  }
+  busy(false);
+  tripScreen();
+}
+async function sha(t) {
+  try {
+    const b = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(t));
+    return Array.from(new Uint8Array(b)).map(x => x.toString(16).padStart(2, '0')).join('');
+  } catch (e) { return null; }
+}
+
 function goHome() {
   clearTimeout(doneTimer);
-  if (!me) return boot();
+  if (VKEY) { if (!PH) return bootPhone(); return phoneScreen(); }
+  if (!me) { if (!KEY) return noLink('Driver Log', 'Drivers: open your personal link. Owner: use Admin below.'); return boot(); }
   tripScreen();
 }
 
@@ -148,25 +245,37 @@ function padKey(k) {
   else if (k === 'Del') pin = pin.slice(0, -1);
   else if (pin.length < 4) pin += k;
   drawDots();
-  if (pin.length === 4) setTimeout(adminLogin, 120);
+  if (pin.length === 4) setTimeout(padMode === 'driver' ? phoneLogin : adminLogin, 120);
 }
 
 /* ---------- trip ---------- */
 function tripScreen() {
   $('trip-err').textContent = '';
-  $('hello').textContent = 'Hi ' + me.driver;
+  $('hello').textContent = 'Hi ' + curDriver();
   renderBanners();
-  const o = getOpen()[KEY];
+  const o = getOpen()[curKey()];
+  $('unverified').classList.toggle('hidden', !VKEY || !!sel.verified);
+  $('btn-other-out').classList.toggle('hidden', !!VKEY);
   $('open-box').classList.toggle('hidden', !o);
   $('new-box').classList.toggle('hidden', !!o);
   if (o) {
     $('open-msg').textContent = 'Still driving? You tapped IN on the ' + o.vehicle + ' at ' + fmtTime(o.ts) +
       (sameDay(o.ts, Date.now()) ? '' : ' on ' + fmtDate(o.ts)) + '. Tap OUT when you stop.';
     $('earlier').value = '';
+  } else if (VKEY) {
+    // vehicle phone: the vehicle is fixed
+    sel.vehicle = PH.vehicle;
+    $('btn-in').disabled = false;
+    const g = $('vehicles'); g.textContent = '';
+    g.appendChild(el('div', 'choice on', PH.vehicle));
+    const all = getOpen();
+    const other = Object.keys(all).find(k => k.indexOf('p:') === 0 && k !== curKey() && all[k].vehicle === PH.vehicle);
+    if (other) g.appendChild(el('p', 'warn', other.slice(2) + ' never tapped OUT of this vehicle. If you tap IN, his trip is closed and flagged for your boss.'));
   } else {
     sel.vehicle = null;
     $('btn-in').disabled = true;
     const g = $('vehicles'); g.textContent = '';
+    if (!me.vehicles.length) g.appendChild(el('p', 'muted', 'No vehicles set up yet. Ask your boss to add them.'));
     me.vehicles.forEach(v => {
       const b = document.createElement('button'); b.className = 'choice'; b.textContent = v;
       b.onclick = () => { sel.vehicle = v; g.querySelectorAll('button').forEach(x => x.classList.toggle('on', x === b)); $('btn-in').disabled = false; };
@@ -177,7 +286,7 @@ function tripScreen() {
 }
 
 async function tap(type, manualHHmm) {
-  const o = getOpen()[KEY];
+  const o = getOpen()[curKey()];
   let ts = Date.now();
   if (manualHHmm) {
     if (!o) return;
@@ -189,11 +298,17 @@ async function tap(type, manualHHmm) {
   busy(true, manualHHmm ? 'Saving…' : 'Saving… getting location');
   const loc = manualHHmm ? null : await getLoc(12000);
   const ev = {
-    id: newId(type === 'IN' ? 'T' : 'O'), type: type, key: KEY, driver: me.driver, vehicle: type === 'IN' ? sel.vehicle : (o ? o.vehicle : ''), ts: ts, manual: !!manualHHmm, loc: loc
+    id: newId(type === 'IN' ? 'T' : 'O'), type: type, driver: curDriver(), okey: curKey(),
+    vehicle: type === 'IN' ? sel.vehicle : (o ? o.vehicle : ''), ts: ts, manual: !!manualHHmm, loc: loc
   };
+  if (VKEY) { ev.vkey = VKEY; ev.name = sel.name; ev.pin = sel.pin; } else ev.key = KEY;
   const q = queue(); q.push(ev); setQueue(q);
   const open = getOpen();
-  if (type === 'IN') open[KEY] = { vehicle: ev.vehicle, ts: ts }; else delete open[KEY];
+  if (type === 'IN') {
+    // on a vehicle phone, a new IN also ends whoever was still "driving" this vehicle
+    if (VKEY) Object.keys(open).forEach(k => { if (k.indexOf('p:') === 0 && open[k].vehicle === ev.vehicle) delete open[k]; });
+    open[curKey()] = { vehicle: ev.vehicle, ts: ts };
+  } else delete open[curKey()];
   setOpen(open);
 
   busy(true, 'Syncing…');
@@ -207,14 +322,15 @@ async function tap(type, manualHHmm) {
     ? (type === 'IN' ? 'IN at ' + fmtTime(ts) : 'OUT at ' + fmtTime(ts))
     : 'Not saved';
   $('done-sub').textContent = ok
-    ? (ev.vehicle ? ev.vehicle + ' · ' : '') + me.driver + (manualHHmm ? '' : (loc ? ' · location saved' : ' · location not available'))
+    ? (ev.vehicle ? ev.vehicle + ' · ' : '') + curDriver() + (manualHHmm ? '' : (loc ? ' · location saved' : ' · location not available'))
     : r.message;
   const s = $('done-sync');
-  if (!ok) { s.className = 'banner b-err'; s.textContent = 'Tell Taurean.'; }
+  if (!ok) { s.className = 'banner b-err'; s.textContent = 'Tell your boss.'; }
   else if (r && (r.status === 'ok' || r.status === 'duplicate')) { s.className = 'banner b-ok'; s.textContent = 'Synced to the office sheet.'; }
   else { s.className = 'banner b-off'; s.textContent = 'Saved on this phone. It will sync when you have data or Wi-Fi.'; }
   show('s-done');
-  doneTimer = setTimeout(goHome, 7000);
+  doneTimer = setTimeout(goHome, VKEY ? 5000 : 7000);
+  if (VKEY) { sel.pin = ''; pin = ''; }
 }
 
 /* ---------- sync ---------- */
@@ -236,7 +352,8 @@ async function trySync() {
         notes.push('Not saved: ' + ev.driver + ' ' + ev.type + ' at ' + fmtTime(ev.ts) + ' ' + fmtDate(ev.ts) + '. ' + x.message);
         if (ev.type === 'IN') {
           const o = getOpen();
-          if (o[ev.key] && o[ev.key].ts === ev.ts) { delete o[ev.key]; setOpen(o); }
+          const k = ev.okey || ev.key;
+          if (o[k] && o[k].ts === ev.ts) { delete o[k]; setOpen(o); }
         }
       }
     });
@@ -251,6 +368,8 @@ async function trySync() {
 /* ---------- admin ---------- */
 function startAdmin() {
   clearTimeout(doneTimer);
+  padMode = 'admin';
+  $('pin-title').textContent = 'Admin PIN';
   $('pin-err').textContent = '';
   resetPin();
   show('s-pin');
@@ -263,9 +382,11 @@ async function adminLogin() {
     const m = thisMonth();
     const r = await api({ action: 'adminMonth', pin: pin, month: m }, 20000);
     adminPin = pin; adminRows = r.rows || [];
+    setBiz(r.biz);
     $('month').value = m;
     busy(false);
     renderAdmin();
+    adminTab('trips');
     show('s-admin');
   } catch (e) {
     busy(false);
@@ -282,6 +403,112 @@ async function loadMonth() {
   } catch (e) { alertBanner(e.server ? e.message : 'No connection.'); }
   busy(false);
 }
+/* ---------- admin: drivers ---------- */
+function adminTab(t) {
+  ['trips', 'drivers', 'vehicles'].forEach(x => {
+    $('adm-' + x).classList.toggle('hidden', t !== x);
+    $('tab-' + x).classList.toggle('on', t === x);
+  });
+  if (t === 'drivers') driverAction({ action: 'adminDrivers' });
+  if (t === 'vehicles') vehicleAction({ action: 'adminVehicles' });
+}
+async function vehicleAction(body, msg) {
+  $('veh-err').textContent = '';
+  busy(true, msg || 'Loading vehicles…');
+  try {
+    const r = await api(Object.assign({ pin: adminPin }, body), 25000);
+    if (r.pinMode !== undefined) adminPinMode = !!r.pinMode;
+    renderVehicles(r.vehicles || []);
+    if (body.action === 'adminAddVehicle') $('veh-new').value = '';
+  } catch (e) { $('veh-err').textContent = e.server ? e.message : 'Needs data or Wi-Fi.'; }
+  busy(false);
+}
+function renderVehicles(list) {
+  const box = $('veh-list'); box.textContent = '';
+  if (!list.length) box.appendChild(el('p', 'muted', 'No vehicles yet. Add your first one below.'));
+  list.forEach(v => {
+    const card = el('div', 'drv' + (v.active ? ' on' : ''));
+    const name = el('input', 'text'); name.value = v.name; name.maxLength = 30; card.appendChild(name);
+    const lab = el('label', 'tog'); const cb = el('input'); cb.type = 'checkbox'; cb.checked = v.active;
+    lab.appendChild(cb); lab.appendChild(document.createTextNode(' In use (drivers can pick it)')); card.appendChild(lab);
+    const row = el('div', 'btns');
+    const save = el('button', 'mid', 'Save');
+    save.onclick = () => vehicleAction({ action: 'adminSaveVehicle', row: v.row, name: name.value, active: cb.checked }, 'Saving…');
+    row.appendChild(save);
+    if (v.link) {
+      const wa = el('a', 'mid wa', 'Send phone link');
+      wa.href = 'https://wa.me/?text=' + encodeURIComponent('Open this link on the ' + v.name + ' phone only, then tap the menu and choose "Add to Home screen":\n' + v.link);
+      wa.target = '_blank'; wa.rel = 'noopener'; row.appendChild(wa);
+      const cp = el('button', 'mid light', 'Copy link');
+      cp.onclick = () => { (navigator.clipboard ? navigator.clipboard.writeText(v.link) : Promise.reject()).then(() => { cp.textContent = 'Copied ✓'; }, () => { window.prompt('Copy this link:', v.link); }); };
+      row.appendChild(cp);
+    }
+    card.appendChild(row);
+    if (v.link) {
+      const nl = el('button', 'link', 'New phone link for ' + v.name + ' (old one stops working)');
+      nl.onclick = () => { if (window.confirm('Make a new phone link for ' + v.name + '? The old link stops working straight away.')) vehicleAction({ action: 'adminNewPhoneLink', row: v.row }, 'Making new link…'); };
+      card.appendChild(nl);
+    }
+    box.appendChild(card);
+  });
+}
+async function driverAction(body, msg) {
+  $('drv-err').textContent = '';
+  busy(true, msg || 'Loading drivers…');
+  try {
+    const r = await api(Object.assign({ pin: adminPin }, body), 25000);
+    if (r.pinMode !== undefined) adminPinMode = !!r.pinMode;
+    adminDrivers = r.drivers || [];
+    renderDrivers();
+  } catch (e) { $('drv-err').textContent = e.server ? e.message : 'Needs data or Wi-Fi.'; }
+  busy(false);
+}
+function el(tag, cls, text) { const x = document.createElement(tag); if (cls) x.className = cls; if (text != null) x.textContent = text; return x; }
+function renderDrivers() {
+  const box = $('drv-list'); box.textContent = '';
+  $('drv-mode').value = adminPinMode ? 'PIN' : 'LINK';
+  $('drv-help').textContent = adminPinMode
+    ? 'Type a name and a 4-digit PIN, tick Active and Save. Drivers sign in on the vehicle phones (Vehicles tab has each phone\'s link).'
+    : 'Type a name, tick Active and Save, then send the driver his link. Changing the name on a slot gives that slot a new link automatically.';
+  adminDrivers.forEach(d => {
+    const card = el('div', 'drv' + (d.active ? ' on' : ''));
+    card.appendChild(el('div', 'muted', d.slot));
+    const name = el('input', 'text'); name.value = d.name; name.placeholder = 'Driver name'; name.maxLength = 40;
+    card.appendChild(name);
+    let pinIn = null;
+    if (adminPinMode) {
+      pinIn = el('input', 'text'); pinIn.value = d.pin || ''; pinIn.placeholder = '4-digit PIN'; pinIn.maxLength = 4;
+      pinIn.inputMode = 'numeric'; pinIn.autocomplete = 'off';
+      card.appendChild(pinIn);
+    }
+    const lab = el('label', 'tog'); const cb = el('input'); cb.type = 'checkbox'; cb.checked = d.active;
+    lab.appendChild(cb); lab.appendChild(document.createTextNode(adminPinMode ? ' Active (can drive)' : ' Active (link works)')); card.appendChild(lab);
+    const row = el('div', 'btns');
+    const save = el('button', 'mid', 'Save');
+    save.onclick = () => {
+      const b = { action: 'adminSaveDriver', row: d.row, name: name.value, active: cb.checked };
+      if (pinIn) b.driverPin = pinIn.value.trim();
+      driverAction(b, 'Saving…');
+    };
+    row.appendChild(save);
+    if (d.link) {
+      const wa = el('a', 'mid wa', 'Send on WhatsApp');
+      wa.href = 'https://wa.me/?text=' + encodeURIComponent('Hi ' + d.name + ', this is your personal trip log link. Open it, tap the menu and choose "Add to Home screen". Please don\'t share it - it works like a key.\n' + d.link);
+      wa.target = '_blank'; wa.rel = 'noopener'; row.appendChild(wa);
+      const cp = el('button', 'mid light', 'Copy link');
+      cp.onclick = () => { (navigator.clipboard ? navigator.clipboard.writeText(d.link) : Promise.reject()).then(() => { cp.textContent = 'Copied ✓'; }, () => { window.prompt('Copy this link:', d.link); }); };
+      row.appendChild(cp);
+    }
+    card.appendChild(row);
+    if (d.name && !adminPinMode) {
+      const nl = el('button', 'link', 'Give ' + d.name + ' a new link (old one stops working)');
+      nl.onclick = () => { if (window.confirm('Give ' + d.name + ' a new link? The old link stops working straight away.')) driverAction({ action: 'adminNewLink', row: d.row }, 'Making new link…'); };
+      card.appendChild(nl);
+    }
+    box.appendChild(card);
+  });
+}
+
 function alertBanner(m) { const n = store.get('rt_notices', []); n.push(m); store.set('rt_notices', n); renderBanners(); }
 
 const mins = s => { const m = /^(\d+):(\d{2})$/.exec(s || ''); return m ? (+m[1]) * 60 + (+m[2]) : 0; };
@@ -367,6 +594,16 @@ $('btn-other-out').onclick = () => {
 };
 function confirmBox() { return window.confirm('Tap OUT for the trip you started on another phone?'); }
 $('btn-load').onclick = loadMonth;
+$('tab-trips').onclick = () => adminTab('trips');
+$('tab-drivers').onclick = () => adminTab('drivers');
+$('tab-vehicles').onclick = () => adminTab('vehicles');
+$('btn-add-vehicle').onclick = () => vehicleAction({ action: 'adminAddVehicle', name: $('veh-new').value }, 'Adding…');
+$('drv-mode').onchange = () => {
+  const m = $('drv-mode').value;
+  if (!window.confirm(m === 'PIN' ? 'Switch to PIN sign-in on vehicle phones? Personal links stop being shown.' : 'Switch to personal links on drivers\' own phones?')) { renderDrivers(); return; }
+  driverAction({ action: 'adminSetMode', mode: m }, 'Switching…');
+};
+$('btn-add-driver').onclick = () => driverAction({ action: 'adminAddDriver' }, 'Adding…');
 $('f-driver').onchange = renderAdmin;
 $('btn-xlsx').onclick = downloadXlsx;
 window.addEventListener('online', () => { renderBanners(); trySync(); });
