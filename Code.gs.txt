@@ -18,6 +18,7 @@ const APP_URL = 'https://taureant.github.io/rt-driver-log/';
 const DRIVER_HEAD = ['Slot', 'Driver name', 'Active (Y/N)', 'Link code (do not edit)', 'Personal link (send this)', 'PIN (vehicle phones)'];
 const VEHICLE_HEAD = ['Vehicle', 'Active (Y/N)', 'Phone code (do not edit)', 'Vehicle phone link (send to that phone)'];
 const MODE_SETTING = 'Driver sign-in (LINK or PIN)';
+const FLEET_SETTING = 'Shared driver link code (do not edit)';
 function pinMode_() { return setting_(MODE_SETTING).toUpperCase().indexOf('PIN') === 0; }
 
 /* Menu in the sheet: Driver Log > ... */
@@ -60,6 +61,7 @@ function setup() {
   ensureSetting_('Pop-ups on (Y/N)', 'Y');
   ensureSetting_('Business name (app header)', '');
   ensureSetting_(MODE_SETTING, 'LINK');
+  fleetCode_();
 
   const p = sheet_(PROBLEMS, ['Synced at', 'Driver', 'Tap', 'Vehicle', 'Phone time', 'Problem']);
   p.getRange('A:A').setNumberFormat('yyyy-mm-dd hh:mm');
@@ -113,6 +115,17 @@ function phoneFormula_(r) {
   const id = 'VLOOKUP("Backend ID",Settings!A:B,2,FALSE)';
   return '=IF(OR(A' + r + '="",B' + r + '="N"),"",IF(IFERROR(' + id + ',"")="","Deploy first, then Driver Log > Show my admin link","' +
     APP_URL + '?b="&' + id + '&"&v="&C' + r + '))';
+}
+function fleetCode_() {
+  let c = setting_(FLEET_SETTING);
+  if (!c) { c = newKey_(); ensureSetting_(FLEET_SETTING, c); }
+  return c;
+}
+function fleetLink_() { const id = backendId_(); return id ? APP_URL + '?b=' + id + '&f=' + fleetCode_() : ''; }
+function checkFleet_(code) {
+  if (!pinMode_() || String(code || '').trim().length < 16 || String(code).trim() !== setting_(FLEET_SETTING)) {
+    const e = new Error('This shared link is not active. Ask your boss for the new link.'); e.inactive = true; throw e;
+  }
 }
 function phoneLinkFor_(code) { const id = backendId_(); return id ? APP_URL + '?b=' + id + '&v=' + code : ''; }
 function linkFor_(key) { const id = backendId_(); return id ? APP_URL + '?b=' + id + '&k=' + key : ''; }
@@ -200,18 +213,20 @@ function doPost(e) {
     switch (req.action) {
       case 'me': return json_(me_(req));
       case 'phone': return json_(phone_(req));
+      case 'fleet': return json_(fleet_(req));
       case 'pinCheck': return json_(pinCheck_(req));
       case 'sync': return json_(sync_(Array.isArray(req.events) ? req.events.slice(0, 200) : []));
       case 'adminMonth': return json_({ rows: adminMonth_(req.pin, req.month), biz: setting_('Business name (app header)'), pinMode: pinMode_() });
-      case 'adminDrivers': adminAuth_(req.pin); return json_({ drivers: drivers_(), pinMode: pinMode_() });
-      case 'adminSaveDriver': adminAuth_(req.pin); saveDriver_(req.row, req.name, req.active, req.driverPin); return json_({ drivers: drivers_(), pinMode: pinMode_() });
+      case 'adminDrivers': adminAuth_(req.pin); return json_({ drivers: drivers_(), pinMode: pinMode_(), fleetLink: pinMode_() ? fleetLink_() : '' });
+      case 'adminNewFleetLink': adminAuth_(req.pin); setSetting_(FLEET_SETTING, newKey_()); return json_({ drivers: drivers_(), pinMode: pinMode_(), fleetLink: fleetLink_() });
+      case 'adminSaveDriver': adminAuth_(req.pin); saveDriver_(req.row, req.name, req.active, req.driverPin); return json_({ drivers: drivers_(), pinMode: pinMode_(), fleetLink: pinMode_() ? fleetLink_() : '' });
       case 'adminNewLink': adminAuth_(req.pin); newLink_(req.row); return json_({ drivers: drivers_(), pinMode: pinMode_() });
       case 'adminAddDriver': adminAuth_(req.pin); addSlot_(); return json_({ drivers: drivers_(), pinMode: pinMode_() });
       case 'adminVehicles': adminAuth_(req.pin); return json_({ vehicles: vehicles_(), pinMode: pinMode_() });
       case 'adminSaveVehicle': adminAuth_(req.pin); saveVehicle_(req.row, req.name, req.active); return json_({ vehicles: vehicles_(), pinMode: pinMode_() });
       case 'adminAddVehicle': adminAuth_(req.pin); saveVehicle_(0, req.name, true); return json_({ vehicles: vehicles_(), pinMode: pinMode_() });
       case 'adminNewPhoneLink': adminAuth_(req.pin); newPhoneLink_(req.row); return json_({ vehicles: vehicles_(), pinMode: pinMode_() });
-      case 'adminSetMode': adminAuth_(req.pin); setMode_(req.mode); return json_({ pinMode: pinMode_(), drivers: drivers_() });
+      case 'adminSetMode': adminAuth_(req.pin); setMode_(req.mode); return json_({ pinMode: pinMode_(), drivers: drivers_(), fleetLink: pinMode_() ? fleetLink_() : '' });
       default: return json_({ error: 'Unknown action' });
     }
   } catch (err) {
@@ -332,8 +347,15 @@ function phone_(req) {
     biz: setting_('Business name (app header)'), serverTime: Date.now()
   };
 }
+function fleet_(req) {
+  checkFleet_(req.fcode);
+  const rows = list_(TRIPS), open = [];
+  rows.forEach(r => { if (r[C.IN] instanceof Date && !r[C.OUT]) open.push({ driver: String(r[C.DRIVER]), vehicle: String(r[C.VEH]), ts: r[C.IN].getTime() }); });
+  return { vehicle: '', drivers: pinDrivers_(), vehicles: getConfig_().vehicles, open: open,
+           biz: setting_('Business name (app header)'), serverTime: Date.now() };
+}
 function pinCheck_(req) {
-  vehicleByCode_(req.vkey, true);
+  if (req.fcode) checkFleet_(req.fcode); else vehicleByCode_(req.vkey, true);
   const driver = driverByPin_(req.name, req.pin);
   const rows = list_(TRIPS);
   const i = openFor_(rows, r => r[C.DRIVER] === driver);
@@ -363,8 +385,9 @@ function sync_(events) {
           if (ev.type === 'IN' && rows.some(r => r[C.ID] === id)) return results.push({ id: id, status: 'duplicate' });
           if (ev.type === 'OUT' && rows.some(r => r[C.OUTID] === id)) return results.push({ id: id, status: 'duplicate' });
 
+          if (ev.fcode) checkFleet_(ev.fcode);
           const phoneVehicle = ev.vkey ? vehicleByCode_(ev.vkey, false) : '';
-          const driver = ev.vkey ? driverByPin_(ev.name, ev.pin) : driverByKey_(ev.key);
+          const driver = (ev.vkey || ev.fcode) ? driverByPin_(ev.name, ev.pin) : driverByKey_(ev.key);
           if (phoneVehicle && ev.type === 'IN') ev.vehicle = phoneVehicle;   // a vehicle phone always logs its own vehicle
           const ts = new Date(Number(ev.ts));
           if (now - ts > 40 * 24 * 3600 * 1000) throw new Error('Tap is more than 40 days old.');
@@ -434,7 +457,7 @@ function closeFlagged_(sh, rows, i, ts, note, pops) {
 function logProblem_(ev, msg) {
   const sh = sheet_(PROBLEMS, ['Synced at', 'Driver', 'Tap', 'Vehicle', 'Phone time', 'Problem']);
   const row = ev.key ? list_(DRIVERS).find(r => String(r[3]).trim() === String(ev.key || '').trim()) : null;
-  const who = ev.vkey ? String(ev.name || '?') + ' (vehicle phone)' : row ? (String(row[1]).trim() || String(row[0])) : 'Unknown link';
+  const who = (ev.vkey || ev.fcode) ? String(ev.name || '?') + ' (vehicle phone)' : row ? (String(row[1]).trim() || String(row[0])) : 'Unknown link';
   sh.appendRow([new Date(), who, String(ev.type || ''), String(ev.vehicle || ''),
     isFinite(Number(ev.ts)) ? new Date(Number(ev.ts)) : '', msg]);
 }
@@ -527,6 +550,12 @@ function newPhoneLink_(row) {
   row = Number(row);
   if (!(row >= 2 && row <= v.getLastRow())) throw new Error('Vehicle not found. Reload and try again.');
   v.getRange(row, 3).setValue(newKey_());
+}
+function setSetting_(name, value) {
+  ensureSetting_(name, value);
+  const s = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SETTINGS);
+  const i = list_(SETTINGS).findIndex(r => String(r[0]).trim() === name);
+  s.getRange(i + 2, 2).setValue(value);
 }
 function setMode_(mode) {
   ensureSetting_(MODE_SETTING, 'LINK');
